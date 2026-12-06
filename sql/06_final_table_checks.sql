@@ -128,14 +128,26 @@ ORDER BY n_trips DESC;
 
 -- ---------------------------------------------------------------------
 -- F. Table size and partition count (for the methodology slide; also confirms it is a native table, not a view).
+--    Uses dataset-level INFORMATION_SCHEMA views (TABLES + PARTITIONS), which only need dataset access.
+--    The region-level TABLE_STORAGE view needs project-level bigquery.tables.list, which this account lacks.
 -- ---------------------------------------------------------------------
+WITH part AS (
+    SELECT
+        table_name,
+        COUNT(*) AS total_partitions,
+        SUM(total_rows) AS total_rows,
+        SUM(total_logical_bytes) AS total_logical_bytes
+    FROM nyc_taxi.INFORMATION_SCHEMA.PARTITIONS
+    GROUP BY table_name
+)
+
 SELECT
-    table_name,
-    table_type,
-    total_rows,
-    total_partitions,
-    ROUND(total_logical_bytes / POW(1024, 3), 2) AS logical_gb
-FROM `region-us`.INFORMATION_SCHEMA.TABLE_STORAGE -- TABLE_STORAGE is only exposed at region level, hence the region qualifier.
-WHERE 
-    table_schema = 'nyc_taxi' AND 
-    table_name IN ('trips_unified', 'trips_analytical');
+    t.table_name,
+    t.table_type, -- expect BASE TABLE (a view would show VIEW)
+    p.total_rows,
+    p.total_partitions, -- trips_unified is unpartitioned, so it shows 1
+    ROUND(p.total_logical_bytes / POW(1024, 3), 2) AS logical_gb
+FROM nyc_taxi.INFORMATION_SCHEMA.TABLES AS t
+JOIN part AS p USING (table_name)
+WHERE
+    t.table_name IN ('trips_unified', 'trips_analytical');
