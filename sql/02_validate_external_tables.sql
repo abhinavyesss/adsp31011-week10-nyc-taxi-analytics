@@ -1,6 +1,5 @@
 -- =====================================================================
 -- Sanity checks after registering external tables. 
--- Run each block separately and keep the outputs - they feed the data-quality slide.
 -- =====================================================================
 
 -- ---------------------------------------------------------------------
@@ -73,5 +72,5 @@ SELECT * FROM nyc_taxi.ext_zones ORDER BY LocationID LIMIT 10;
 -- E. Small peek at each source.
 -- ---------------------------------------------------------------------
 SELECT * FROM nyc_taxi.ext_yellow LIMIT 5;
-SELECT * FROM nyc_taxi.ext_green  LIMIT 5;
-SELECT * FROM nyc_taxi.ext_fhv    LIMIT 5;
+SELECT * FROM nyc_taxi.ext_green LIMIT 5;
+SELECT * FROM nyc_taxi.ext_fhv LIMIT 5;
