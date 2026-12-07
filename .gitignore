@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Can't commit credentials.
+*.json
+.env
+*.pem
+*.key
+
+# Public URL lets anyone run BigQuery jobs.
+app_url.txt
