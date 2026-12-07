@@ -55,7 +55,6 @@ yellow AS (
         CAST(NULL AS INT64) AS sr_flag,
         _FILE_NAME AS source_file
     FROM nyc_taxi.ext_yellow
-    -- WHERE _FILE_NAME LIKE '%2025-01%'
 ),
 
 green AS (
@@ -88,7 +87,6 @@ green AS (
         CAST(NULL AS INT64) AS sr_flag,
         _FILE_NAME AS source_file
     FROM nyc_taxi.ext_green
-    -- WHERE _FILE_NAME LIKE '%2025-01%'
 ),
 
 fhv AS (
@@ -121,7 +119,6 @@ fhv AS (
         SR_Flag AS sr_flag,
         _FILE_NAME AS source_file
     FROM nyc_taxi.ext_fhv
-    -- WHERE _FILE_NAME LIKE '%2025-01%'
 ),
 
 all_trips AS (
