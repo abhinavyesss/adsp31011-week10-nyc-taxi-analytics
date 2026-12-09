@@ -20,3 +20,14 @@ family = "Lexend"
 url = "app/static/Lexend-Bold.ttf"
 weight = "700"
 style = "normal"
+
+# Defining separate light and dark themes keeps the Light/Dark switcher in the app's Settings menu.
+# Without these sections, the [theme] options above make a single fixed custom theme and the switcher disappears.
+# Both sections inherit everything from [theme]; only the base colour scheme differs.
+[theme.light]
+font = "Lexend, sans-serif"
+headingFont = "Lexend, sans-serif"
+
+[theme.dark]
+font = "Lexend, sans-serif"
+headingFont = "Lexend, sans-serif"

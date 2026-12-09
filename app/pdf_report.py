@@ -31,10 +31,11 @@ def _safe(text) -> str:
 
     '''Make any value printable: Lexend is covering Unicode; Helvetica needs Latin-1.'''
 
-    text = str(text)
+    # Lexend has no arrow glyph (U+2192), so the route arrow is always written as '->'.
+    text = str(text).replace('→', '->')
     if HAS_LEXEND:
         return text
-    text = text.replace('→', '->').replace('—', '-').replace('–', '-')
+    text = text.replace('—', '-').replace('–', '-')
 
     return text.encode('latin-1', 'replace').decode('latin-1')
 
