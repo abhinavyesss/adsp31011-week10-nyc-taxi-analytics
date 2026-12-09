@@ -1,0 +1,22 @@
+# Streamlit settings, read automatically from .streamlit/ in the working directory.
+
+[server]
+# Serving files in app/static/ at the URL path app/static/, which the font faces below are loading from.
+enableStaticServing = true
+
+[theme]
+# Using Lexend for all text; falling back to the system sans-serif if the font files are missing.
+font = "Lexend, sans-serif"
+headingFont = "Lexend, sans-serif"
+
+[[theme.fontFaces]]
+family = "Lexend"
+url = "app/static/Lexend-Regular.ttf"
+weight = "400"
+style = "normal"
+
+[[theme.fontFaces]]
+family = "Lexend"
+url = "app/static/Lexend-Bold.ttf"
+weight = "700"
+style = "normal"

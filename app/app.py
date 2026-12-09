@@ -24,6 +24,7 @@ from google.genai import types
 import pandas as pd
 import streamlit as st
 
+from pdf_report import build_pdf
 from prompt import SCHEMA, build_repair_prompt, build_system_prompt
 from sql_guard import validate_sql
 
@@ -69,7 +70,16 @@ LABEL_WORDS = {
     'pu': 'pickup',
     'do': 'dropoff',
     'id': 'ID',
+    'fhv': 'FHV',
 }
+
+# Chart layout rules.
+VERTICAL_MAX_BARS = 15 # Vertical bars with slanted labels up to this many bars...
+VERTICAL_MAX_LABEL_CHARS = 32 # ...and only while labels stay short (zone names fit); long labels (e.g. routes) read better horizontally.
+MAX_BARS = 50
+SERIES_MAGNITUDE_RATIO = 20 # Extra numeric columns join a line chart only if within 20x the main metric's scale.
+SEQUENTIAL_RANGE = ['#9ecae1', '#08306b'] # Light to dark blue; the lightest shade stays visible on white.
+DIVERGING_SCHEME = 'redblue' # Red for negative, blue for positive, neutral at 0.
 
 def log_event(**fields):
 
@@ -209,6 +219,69 @@ def _label(col: str) -> str:
 
     return text[:1].upper() + text[1:]
 
+def _color_scale(values: pd.Series) -> alt.Scale:
+
+    '''Diverging scale centred on 0 when the values cross zero, otherwise a light-to-dark sequential scale.'''
+
+    if values.min() < 0 < values.max():
+        return alt.Scale(scheme=DIVERGING_SCHEME, domainMid=0)
+
+    return alt.Scale(range=SEQUENTIAL_RANGE)
+
+def _bar_chart(df: pd.DataFrame, x: str, y: str, x_label: str, y_label: str):
+
+    '''Vertical bars with slanted labels for few, short categories; horizontal bars otherwise. Colour follows the value.'''
+
+    plot_df = df.head(MAX_BARS)
+    max_label_chars = plot_df[x].astype(str).str.len().max()
+    color = alt.Color('{}:Q'.format(y), scale=_color_scale(plot_df[y]), legend=None)
+    tooltip = list(plot_df.columns)
+
+    if len(plot_df) <= VERTICAL_MAX_BARS and max_label_chars <= VERTICAL_MAX_LABEL_CHARS:
+        return alt.Chart(plot_df).mark_bar().encode(
+            x=alt.X('{}:N'.format(x), sort=None, title=x_label, axis=alt.Axis(labelAngle=-45, labelLimit=220)),  # Keeping the query's ORDER BY.
+            y=alt.Y('{}:Q'.format(y), title=y_label),
+            color=color,
+            tooltip=tooltip,
+        ).properties(height=380)
+
+    return alt.Chart(plot_df).mark_bar().encode(
+        y=alt.Y('{}:N'.format(x), sort=None, title=None, axis=alt.Axis(labelLimit=400)),  # Keeping the query's ORDER BY.
+        x=alt.X('{}:Q'.format(y), title=y_label),
+        color=color,
+        tooltip=tooltip,
+    ).properties(height=max(200, 24 * len(plot_df)))
+
+def _line_chart(df: pd.DataFrame, x: str, series: list, x_label: str):
+
+    '''One line per metric when several comparable metrics are present; one line with value-coloured points otherwise.'''
+
+    if pd.api.types.is_datetime64_any_dtype(df[x]):
+        x_enc = alt.X('{}:T'.format(x), title=x_label)
+    else:
+        x_enc = alt.X('{}:O'.format(x), title=x_label, sort=None, axis=alt.Axis(labelAngle=0))  # Hours, months and weekdays are ordered categories.
+
+    if len(series) > 1:
+        long_df = df[[x] + series].melt(id_vars=[x], var_name='series', value_name='value')
+        long_df['series'] = long_df['series'].map(_label)
+
+        return alt.Chart(long_df).mark_line(point=True).encode(
+            x=x_enc,
+            y=alt.Y('value:Q', title=None),
+            color=alt.Color('series:N', title=None, legend=alt.Legend(orient='top')),
+            tooltip=[x, 'series', 'value'],
+        ).properties(height=380)
+
+    y = series[0]
+    base = alt.Chart(df).encode(x=x_enc, y=alt.Y('{}:Q'.format(y), title=_label(y)))
+    line = base.mark_line(color='#6baed6')
+    points = base.mark_point(filled=True, size=70, opacity=1).encode(
+        color=alt.Color('{}:Q'.format(y), scale=_color_scale(df[y]), legend=None),
+        tooltip=list(df.columns),
+    )
+
+    return (line + points).properties(height=380)
+
 def make_chart(df: pd.DataFrame) -> tuple:
 
     '''Return (chart, title) for the result shape, or (None, None) when no chart fits.'''
@@ -221,7 +294,7 @@ def make_chart(df: pd.DataFrame) -> tuple:
     first = df.columns[0]
     is_time_first = any(h in first.lower() for h in TIME_COLUMN_HINTS) or pd.api.types.is_datetime64_any_dtype(df[first])
 
-    # Pick the x column: a time-like first column, else the first non-numeric column.
+    # Picking the x column: a time-like first column, else the first non-numeric column.
     if is_time_first:
         x = first
     else:
@@ -238,25 +311,23 @@ def make_chart(df: pd.DataFrame) -> tuple:
     if not y_candidates:
         return None, None
     y = y_candidates[0]
-
-    # Building the title from the metric and the dimension, e.g. 'Number of trips by pickup borough'.
     x_label = 'Route (pickup → dropoff)' if x == 'route' else _label(x)
-    y_label = _label(y)
-    title = '{} by {}'.format(y_label, x_label[:1].lower() + x_label[1:])
 
     if is_time_first:
-        if pd.api.types.is_datetime64_any_dtype(df[x]):
-            x_enc = alt.X('{}:T'.format(x), title=x_label)
-        else:
-            x_enc = alt.X('{}:O'.format(x), title=x_label, sort=None)  # Hours, months and weekdays are ordered categories.
-        chart = alt.Chart(df).mark_line(point=True).encode(x=x_enc, y=alt.Y('{}:Q'.format(y), title=y_label), tooltip=list(df.columns))
+        # Adding further metrics as extra lines only when they are on a comparable scale (e.g. yellow/green/fhv shares, not a raw total).
+        y_max = max(abs(df[y].max()), 1e-9)
+        series = [c for c in y_candidates if 1 / SERIES_MAGNITUDE_RATIO <= max(abs(df[c].max()), 1e-9) / y_max <= SERIES_MAGNITUDE_RATIO][:6]
+        metric_label = ', '.join(_label(c) for c in series) if len(series) <= 3 else 'Values'
+        chart = _line_chart(df, x, series, x_label)
     else:
-        plot_df = df.head(50)
-        chart = alt.Chart(plot_df).mark_bar().encode(
-            y=alt.Y('{}:N'.format(x), sort=None, title=None),  # Keep the query's ORDER BY.
-            x=alt.X('{}:Q'.format(y), title=y_label),
-            tooltip=list(plot_df.columns),
-        ).properties(height=max(200, 24 * len(plot_df)))
+        metric_label = _label(y)
+        chart = _bar_chart(df, x, y, x_label, metric_label)
+
+    # Building the title from the metric(s) and the dimension, e.g. 'Number of trips by pickup borough'.
+    title = '{} by {}'.format(metric_label, x_label[:1].lower() + x_label[1:])
+
+    # Using Lexend for all chart text (axes, labels, legends); falling back to sans-serif if it is not available.
+    chart = chart.configure(font='Lexend, sans-serif')
 
     return chart, title
 
@@ -267,33 +338,6 @@ st.set_page_config(page_title='NYC Mobility Q&A', page_icon='🚕', layout='wide
 st.title('NYC Urban Mobility Q&A')
 st.caption('Ask about 2025 Yellow, Green and FHV trips. Answers are generated as SQL by Gemini and run on `{}`.'.format(TABLE_FQN))
 
-# Rendering the footer here, before any st.stop(), as a fixed bar so it shows on every page state.
-# The padding on the main block is keeping the last element from hiding behind the footer.
-st.markdown(
-    '''
-    <style>
-        .block-container { padding-bottom: 4rem; }
-        .app-footer {
-            position: fixed;
-            left: 0;
-            bottom: 0;
-            width: 100%;
-            padding: 0.5rem 1rem;
-            text-align: center;
-            font-size: 0.8rem;
-            opacity: 0.85;
-            background: rgba(128, 128, 128, 0.12);
-            backdrop-filter: blur(6px);
-            z-index: 1000;
-        }
-    </style>
-    <div class="app-footer">
-        Created by Abhinav Kumar as a final project for
-        <b>ADSP 31011 IP09 (Autumn 2026) Cloud-Native Data Engineering</b>.
-    </div>
-    ''',
-    unsafe_allow_html=True,
-)
 
 with st.sidebar:
     
@@ -398,3 +442,26 @@ if submitted and question.strip():
     st.dataframe(df, width='stretch', hide_index=True)
     if len(df) == MAX_RESULT_ROWS:
         st.caption('Showing the first {:,} rows.'.format(MAX_RESULT_ROWS))
+
+    # Step 6e: PDF export. Building it now so the button is ready; on_click='ignore' is stopping the click
+    # from rerunning the script, so the answer stays on screen after the download.
+    try:
+        pdf_bytes = build_pdf(
+            question=question,
+            sql=guard.sql,
+            df=df,
+            chart=chart,
+            chart_title=chart_title,
+            meta={'model': model_used, 'scanned': 'cached' if stats.get('cache_hit') else '{:.2f} GB'.format(gb)},
+        )
+        st.download_button(
+            'Download PDF',
+            data=pdf_bytes,
+            file_name='nyc-taxi-answer-{}.pdf'.format(time.strftime('%Y%m%d-%H%M%S')),
+            mime='application/pdf',
+            icon=':material/download:',
+            on_click='ignore',
+        )
+    except Exception as e:  # A PDF failure is never breaking the answer itself.
+        log_event(event='pdf_error', question=question, error=str(e))
+        st.caption('PDF export is unavailable for this result ({}).'.format(e))

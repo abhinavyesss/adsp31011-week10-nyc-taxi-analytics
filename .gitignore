@@ -1,3 +1,4 @@
+# Cache files and virtual environments.
 __pycache__/
 *.pyc
 .venv/
@@ -12,3 +13,6 @@ venv/
 
 # Public URL lets anyone run BigQuery jobs.
 app_url.txt
+
+# Data files. 
+results/

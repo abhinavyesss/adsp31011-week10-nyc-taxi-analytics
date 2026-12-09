@@ -7,12 +7,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
 # Setting the working directory inside the container to /app.
 WORKDIR /app
 
+# Installing a font, because vl-convert needs one to draw chart text into the PDF's PNG (the slim image ships none).
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
+
 # Installing dependencies from requirements.txt.
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-# Copying the application files (app.py, prompt.py, sql_guard.py) into the working directory.
-COPY app.py prompt.py sql_guard.py ./
+# Copying the application files (app.py, pdf_report.py, prompt.py, sql_guard.py) into the working directory.
+COPY app.py pdf_report.py prompt.py sql_guard.py ./
+
+# Copying the Streamlit theme (Lexend font settings) and the static folder holding the Lexend font files.
+COPY .streamlit/ ./.streamlit/
+COPY static/ ./static/
 
 # Run as a non-root user.
 RUN useradd --create-home appuser
