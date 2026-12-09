@@ -10,6 +10,22 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # ---------------------------------------------------------------------
+# Retrying a command every 2 seconds until it is succeeding, for transient network errors.
+# Cloud Shell is sometimes refusing connections to Artifact Registry mid-push; a later attempt is usually succeeding.
+# Docker is skipping layers that were already uploaded, so each retry is only resending what is missing.
+# There is no attempt limit, so press Ctrl+C if the same non-network error keeps repeating (e.g. a permission error).
+# ---------------------------------------------------------------------
+retry() {
+    local attempt=1
+
+    until "$@"; do
+        echo "   Attempt ${attempt} failed; retrying in 2s (Ctrl+C to stop)..." >&2
+        sleep 2
+        attempt=$(( attempt + 1 ))
+    done
+}
+
+# ---------------------------------------------------------------------
 # 0. Defining the settings (overriding any of them with env vars, e.g. SEMVER=v1.1.0 bash deploy.sh).
 # ---------------------------------------------------------------------
 PROJECT_ID="${PROJECT_ID:-handy-diorama-510901-t5}"
@@ -90,9 +106,9 @@ docker build --no-cache --platform linux/amd64 -t "${IMAGE_NAME}:${SEMVER}" .
 docker tag "${IMAGE_NAME}:${SEMVER}" "${IMAGE}:${SEMVER}"
 docker tag "${IMAGE_NAME}:${SEMVER}" "${IMAGE}:${TRACE}"
 
-echo '>> Pushing image...'
-docker push "${IMAGE}:${SEMVER}"
-docker push "${IMAGE}:${TRACE}"
+echo '>> Pushing image (retrying automatically on network errors)...'
+retry docker push "${IMAGE}:${SEMVER}"
+retry docker push "${IMAGE}:${TRACE}"
 docker image ls "$IMAGE_NAME"
 
 # ---------------------------------------------------------------------
@@ -118,7 +134,7 @@ docker rm -f taxi-local >/dev/null
 #    The --max-instances flag is capping cost if the public URL is getting traffic, and --session-affinity is keeping Streamlit's websocket on one instance.
 # ---------------------------------------------------------------------
 echo ">> Deploying $SERVICE from ${IMAGE}:${TRACE}..."
-gcloud run deploy "$SERVICE" \
+retry gcloud run deploy "$SERVICE" \
     --image "${IMAGE}:${TRACE}" \
     --region "$REGION" \
     --service-account "$SA_EMAIL" \
@@ -147,4 +163,4 @@ echo "Running image: $(gcloud run services describe "$SERVICE" --region "$REGION
 echo "Service account: $(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(spec.template.spec.serviceAccountName)')"
 gcloud run revisions list --service "$SERVICE" --region "$REGION" --limit 3
 
-echo ">> The app is deployed at `$URL."
+echo ">> The app is deployed at $URL."
