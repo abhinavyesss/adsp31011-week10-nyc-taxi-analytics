@@ -51,6 +51,26 @@ REQUIRED_QUESTIONS = [
 
 TIME_COLUMN_HINTS = ('hour', 'month', 'date', 'week', 'dayofweek', 'day_of_week', 'time', 'year')
 
+# Mapping common alias fragments to readable words for chart titles and axis labels.
+LABEL_WORDS = {
+    'n': 'number of',
+    'num': 'number of',
+    'cnt': 'count of',
+    'avg': 'average',
+    'pct': '%',
+    'p50': 'median',
+    'med': 'median',
+    'mi': '(miles)',
+    'min': '(min)',
+    'mph': '(mph)',
+    'usd': '($)',
+    'dayofweek': 'day of week',
+    'dayname': 'day',
+    'pu': 'pickup',
+    'do': 'dropoff',
+    'id': 'ID',
+}
+
 def log_event(**fields):
 
     '''Write one JSON line per event to Cloud Logging. Used later for the AI-agent evaluation.'''
@@ -178,11 +198,24 @@ def _normalise_types(df: pd.DataFrame) -> pd.DataFrame:
 
     return df
 
-def make_chart(df: pd.DataFrame):
+def _label(col: str) -> str:
+
+    '''Turn a snake_case column alias into a readable label, e.g. n_trips -> Number of trips.'''
+
+    words = [LABEL_WORDS.get(w, w) for w in col.lower().split('_') if w]
+    if '%' in words:  # Moving the percent sign to the end, e.g. pct_share -> Share (%).
+        words = [w for w in words if w != '%'] + ['(%)']
+    text = ' '.join(words).strip()
+
+    return text[:1].upper() + text[1:]
+
+def make_chart(df: pd.DataFrame) -> tuple:
+
+    '''Return (chart, title) for the result shape, or (None, None) when no chart fits.'''
 
     if df is None or len(df) < 2 or df.shape[1] < 2:
-        return None
-    
+        return None, None
+
     df = _normalise_types(df)
     numeric = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])]
     first = df.columns[0]
@@ -194,7 +227,7 @@ def make_chart(df: pd.DataFrame):
     else:
         dims = [c for c in df.columns if c not in numeric]
         if not dims:
-            return None
+            return None, None
         x = dims[0]
         # Routes: two label columns (pickup -> dropoff) become one label.
         if len(dims) >= 2 and {'pickup', 'dropoff'} <= {w for d in dims[:2] for w in d.lower().split('_')}:
@@ -203,24 +236,29 @@ def make_chart(df: pd.DataFrame):
 
     y_candidates = [c for c in numeric if c != x]
     if not y_candidates:
-        return None
+        return None, None
     y = y_candidates[0]
+
+    # Building the title from the metric and the dimension, e.g. 'Number of trips by pickup borough'.
+    x_label = 'Route (pickup → dropoff)' if x == 'route' else _label(x)
+    y_label = _label(y)
+    title = '{} by {}'.format(y_label, x_label[:1].lower() + x_label[1:])
 
     if is_time_first:
         if pd.api.types.is_datetime64_any_dtype(df[x]):
-            x_enc = alt.X('{}:T'.format(x), title=x)
+            x_enc = alt.X('{}:T'.format(x), title=x_label)
         else:
-            x_enc = alt.X('{}:O'.format(x), title=x, sort=None)  # Hours, months and weekdays are ordered categories.
-        chart = alt.Chart(df).mark_line(point=True).encode(x=x_enc, y=alt.Y('{}:Q'.format(y), title=y), tooltip=list(df.columns))
+            x_enc = alt.X('{}:O'.format(x), title=x_label, sort=None)  # Hours, months and weekdays are ordered categories.
+        chart = alt.Chart(df).mark_line(point=True).encode(x=x_enc, y=alt.Y('{}:Q'.format(y), title=y_label), tooltip=list(df.columns))
     else:
         plot_df = df.head(50)
         chart = alt.Chart(plot_df).mark_bar().encode(
             y=alt.Y('{}:N'.format(x), sort=None, title=None),  # Keep the query's ORDER BY.
-            x=alt.X('{}:Q'.format(y), title=y),
+            x=alt.X('{}:Q'.format(y), title=y_label),
             tooltip=list(plot_df.columns),
         ).properties(height=max(200, 24 * len(plot_df)))
 
-    return chart
+    return chart, title
 
 # ---------------------------------------------------------------------
 # 6. UI.
@@ -228,6 +266,34 @@ def make_chart(df: pd.DataFrame):
 st.set_page_config(page_title='NYC Mobility Q&A', page_icon='🚕', layout='wide')
 st.title('NYC Urban Mobility Q&A')
 st.caption('Ask about 2025 Yellow, Green and FHV trips. Answers are generated as SQL by Gemini and run on `{}`.'.format(TABLE_FQN))
+
+# Rendering the footer here, before any st.stop(), as a fixed bar so it shows on every page state.
+# The padding on the main block is keeping the last element from hiding behind the footer.
+st.markdown(
+    '''
+    <style>
+        .block-container { padding-bottom: 4rem; }
+        .app-footer {
+            position: fixed;
+            left: 0;
+            bottom: 0;
+            width: 100%;
+            padding: 0.5rem 1rem;
+            text-align: center;
+            font-size: 0.8rem;
+            opacity: 0.85;
+            background: rgba(128, 128, 128, 0.12);
+            backdrop-filter: blur(6px);
+            z-index: 1000;
+        }
+    </style>
+    <div class="app-footer">
+        Created by Abhinav Kumar as a final project for
+        <b>ADSP 31011 IP09 (Autumn 2026) Cloud-Native Data Engineering</b>.
+    </div>
+    ''',
+    unsafe_allow_html=True,
+)
 
 with st.sidebar:
     
@@ -323,9 +389,9 @@ if submitted and question.strip():
         st.info('The query ran but returned no rows. The question may need a different filter or trip type.')
         st.stop()
 
-    chart = make_chart(df)
+    chart, chart_title = make_chart(df)
     if chart is not None:
-        st.subheader('Chart')
+        st.subheader(chart_title)
         st.altair_chart(chart, width='stretch')
 
     st.subheader('Result')
