@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 
 # =====================================================================
-# Builds the Docker image explicitly, pushes it to Artifact Registry and deploys it to Cloud Run.
-# Run from Cloud Shell with: bash app/deploy.sh.
-# Idempotent: Safe to re-run after code changes (each run pushes a new date-serial tag and redeploys).
-# No keys are created or used - the app authenticates as the Cloud Run service account.
+# Building the Docker image explicitly, pushing it to Artifact Registry and deploying it to Cloud Run.
+# Running from Cloud Shell with: bash app/deploy.sh.
+# Idempotent: Safe to re-run after code changes (each run is pushing a new date-serial tag and redeploying).
+# No keys are being created or used - the app is authenticating as the Cloud Run service account.
 # =====================================================================
 set -euo pipefail
 cd "$(dirname "$0")"
 
 # ---------------------------------------------------------------------
-# 0. Settings (override any of them with env vars, e.g. SEMVER=v1.1.0 bash deploy.sh).
+# 0. Defining the settings (overriding any of them with env vars, e.g. SEMVER=v1.1.0 bash deploy.sh).
 # ---------------------------------------------------------------------
 PROJECT_ID="${PROJECT_ID:-handy-diorama-510901-t5}"
 REGION="${REGION:-us-central1}"
@@ -19,9 +19,9 @@ SA_NAME="${SA_NAME:-taxi-gemini-app-sa}"
 REPO="${REPO:-adsp31011-w10-taxi}"
 IMAGE_NAME="${IMAGE_NAME:-taxi-gemini-app}"
 SEMVER="${SEMVER:-v1.0.0}"
-TRACE="$(date +%Y%m%d-%H%M)"  # Date-serial tag, unique per run, so every deploy is traceable.
+TRACE="$(date +%Y%m%d-%H%M)"  # Creating a date-serial tag, unique per run, so every deploy is staying traceable.
 VERTEX_LOCATION="${VERTEX_LOCATION:-global}"
-GEMINI_MODELS="${GEMINI_MODELS:-gemini-3.8-flash,gemini-3.7-flash}"  # Tried in order; the first available model wins.
+GEMINI_MODELS="${GEMINI_MODELS:-gemini-3.8-flash,gemini-3.7-flash}"  # Trying the models in order and using the first available one.
 BQ_DATASET="${BQ_DATASET:-nyc_taxi}"
 BQ_TABLE="${BQ_TABLE:-trips_analytical}"
 BQ_LOCATION="${BQ_LOCATION:-US}"
@@ -36,7 +36,7 @@ gcloud config set project "$PROJECT_ID" --quiet
 echo ">> Project: $PROJECT_ID | Region: $REGION | Image: $IMAGE | Tags: $SEMVER, $TRACE"
 
 # ---------------------------------------------------------------------
-# 1. Enable the APIs the app needs.
+# 1. Enabling the APIs the app is needing.
 # ---------------------------------------------------------------------
 echo '>> Enabling APIs...'
 gcloud services enable \
@@ -48,7 +48,7 @@ gcloud services enable \
     --quiet
 
 # ---------------------------------------------------------------------
-# 2. Dedicated runtime service account (least privilege, no keys).
+# 2. Creating a dedicated runtime service account (least privilege, no keys).
 # ---------------------------------------------------------------------
 if ! gcloud iam service-accounts describe "$SA_EMAIL" >/dev/null 2>&1; then
     echo ">> Creating service account $SA_EMAIL..."
@@ -72,8 +72,8 @@ if [[ "${NEW_SA:-0}" == '1' ]]; then
 fi
 
 # ---------------------------------------------------------------------
-# 3. Artifact Registry repository (created once) and Docker auth.
-#    The repository is regional, in the same region as Cloud Run.
+# 3. Creating the Artifact Registry repository (once) and configuring Docker auth.
+#    The repository is being kept regional, in the same region as Cloud Run.
 # ---------------------------------------------------------------------
 if ! gcloud artifacts repositories describe "$REPO" --location="$REGION" >/dev/null 2>&1; then
     echo ">> Creating Artifact Registry repository $REPO..."
@@ -82,8 +82,8 @@ fi
 gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
 
 # ---------------------------------------------------------------------
-# 4. Build, tag twice, push.
-#    The --platform flag guarantees an amd64 image (what Cloud Run runs), even if built on an ARM laptop.
+# 4. Building, tagging twice and pushing the image.
+#    The --platform flag is guaranteeing an amd64 image (what Cloud Run is running), even if it is being built on an ARM laptop.
 # ---------------------------------------------------------------------
 echo '>> Building image...'
 docker build --no-cache --platform linux/amd64 -t "${IMAGE_NAME}:${SEMVER}" .
@@ -96,8 +96,8 @@ docker push "${IMAGE}:${TRACE}"
 docker image ls "$IMAGE_NAME"
 
 # ---------------------------------------------------------------------
-# 5. Local proof: the container starts and Streamlit answers its health check.
-#    Questions will not work locally (no service account inside a Cloud Shell container); that is tested on Cloud Run.
+# 5. Proving locally that the container is starting and Streamlit is answering its health check.
+#    Questions are not working locally (no service account is available inside a Cloud Shell container); they are being tested on Cloud Run.
 # ---------------------------------------------------------------------
 echo '>> Local container check...'
 docker rm -f taxi-local >/dev/null 2>&1 || true
@@ -113,9 +113,9 @@ docker ps --filter name=taxi-local
 docker rm -f taxi-local >/dev/null
 
 # ---------------------------------------------------------------------
-# 6. Deploy to Cloud Run by the TRACEABLE tag (never :latest).
-#    The --set-env-vars flag uses '^@^' as the delimiter because GEMINI_MODELS itself contains commas.
-#    The --max-instances flag caps cost if the public URL gets traffic, and --session-affinity keeps Streamlit's websocket on one instance.
+# 6. Deploying to Cloud Run by the TRACEABLE tag (never :latest).
+#    The --set-env-vars flag is using '^@^' as the delimiter because GEMINI_MODELS is carrying commas itself.
+#    The --max-instances flag is capping cost if the public URL is getting traffic, and --session-affinity is keeping Streamlit's websocket on one instance.
 # ---------------------------------------------------------------------
 echo ">> Deploying $SERVICE from ${IMAGE}:${TRACE}..."
 gcloud run deploy "$SERVICE" \
@@ -135,14 +135,14 @@ gcloud run deploy "$SERVICE" \
     --quiet
 
 # ---------------------------------------------------------------------
-# 7. Record the URL and run the acceptance checks.
+# 7. Recording the URL and running the acceptance checks.
 # ---------------------------------------------------------------------
 URL="$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')"
 echo "$URL" > ../app_url.txt
 
 echo '>> Acceptance checks...'
-echo "HTTP status: $(curl -s -o /dev/null -w '%{http_code}' "$URL/_stcore/health")"  # Expect 200.
-echo "Health body: $(curl -s "$URL/_stcore/health")"  # Expect ok.
+echo "HTTP status: $(curl -s -o /dev/null -w '%{http_code}' "$URL/_stcore/health")"  # Expecting 200.
+echo "Health body: $(curl -s "$URL/_stcore/health")"  # Expecting ok.
 echo "Running image: $(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(spec.template.spec.containers[0].image)')"
 echo "Service account: $(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(spec.template.spec.serviceAccountName)')"
 gcloud run revisions list --service "$SERVICE" --region "$REGION" --limit 3
