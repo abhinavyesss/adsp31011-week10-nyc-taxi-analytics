@@ -18,6 +18,8 @@ COPY app.py prompt.py sql_guard.py ./
 RUN useradd --create-home appuser
 USER appuser
 
-# Cloud Run injects $PORT (default 8080). Shell form so $PORT is expanded.
+# Cloud Run injects $PORT (default 8080). 
+# JSON form with sh -c so $PORT is still expanded.
+# `exec` so Streamlit replaces the shell as PID 1 and receives Cloud Run's shutdown signals directly.
 EXPOSE 8080
-CMD streamlit run app.py --server.port=${PORT:-8080} --server.address=0.0.0.0 --server.headless=true --browser.gatherUsageStats=false
+CMD ["sh", "-c", "exec streamlit run app.py --server.port=${PORT:-8080} --server.address=0.0.0.0 --server.headless=true --browser.gatherUsageStats=false"]
