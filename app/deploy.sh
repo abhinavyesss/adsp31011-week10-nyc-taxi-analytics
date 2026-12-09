@@ -147,4 +147,4 @@ echo "Running image: $(gcloud run services describe "$SERVICE" --region "$REGION
 echo "Service account: $(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(spec.template.spec.serviceAccountName)')"
 gcloud run revisions list --service "$SERVICE" --region "$REGION" --limit 3
 
-echo ">> Deployed: $URL"
+echo "The app is deployed at `$URL`."
