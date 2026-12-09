@@ -36,9 +36,9 @@ dropoff_service_zone   | STRING   | Same values as pickup_service_zone.
 passenger_count        | INT64    | yellow/green only.
 trip_distance          | FLOAT64  | Miles. yellow/green only.
 avg_speed_mph          | FLOAT64  | yellow/green only.
-ratecode_id            | INT64    | yellow/green only. 1 = standard, 2 = JFK, 3 = Newark, 4 = Nassau/Westchester, 5 = negotiated, 6 = group.
+ratecode_id            | INT64    | yellow/green only. 1 = standard, 2 = JFK, 3 = Newark, 4 = Nassau/Westchester, 5 = negotiated, 6 = group, 99 = unknown.
 store_and_fwd_flag     | STRING   | yellow/green only.
-payment_type           | INT64    | yellow/green only. 1 = credit card, 2 = cash, 3 = no charge, 4 = dispute, 0 = flex fare/unknown.
+payment_type           | INT64    | yellow/green only. 0 = flex fare, 1 = credit card, 2 = cash, 3 = no charge, 4 = dispute, 5 = unknown, 6 = voided trip.
 fare_amount            | FLOAT64  | USD. yellow/green only.
 extra                  | FLOAT64  | yellow/green only.
 mta_tax                | FLOAT64  | yellow/green only.
@@ -74,7 +74,8 @@ RULES:
 2. The query must start with SELECT or WITH. Never use INSERT, UPDATE, DELETE, MERGE, CREATE, DROP, ALTER, TRUNCATE, GRANT, REVOKE, DECLARE, SET, CALL, EXPORT or EXECUTE.
 3. Trip counts: use COUNT(*). Include all trip types unless the question names one.
 4. Money, distance, passenger, speed and tip questions: fhv has NULL for these, so filter trip_type IN ('yellow', 'green').
-5. Tip questions: also filter payment_type = 1 (cash tips are not recorded).
+5. Tip questions: also filter payment_type = 1 (cash tips are not recorded). The only exception is a breakdown BY payment type:
+   keep all payment types, but label cash as 'Cash (tips not recorded)' so a $0 average is not read as riders tipping nothing.
 6. Zone / borough / route rankings: exclude non-geographic locations unless the user asks about them:
    pickup side:  pu_location_id IS NOT NULL AND pu_location_id NOT IN (264, 265)
    dropoff side: do_location_id IS NOT NULL AND do_location_id NOT IN (264, 265)
@@ -86,6 +87,11 @@ RULES:
    Use short snake_case aliases such as n_trips, avg_fare, pct_share. Round averages and percentages to 2 decimals.
 10. Time series must be ordered by the time column ascending.
 11. If the question cannot be answered from this table, return: SELECT 'This question cannot be answered from the trips table' AS message
+12. Coded columns (payment_type, ratecode_id, green_trip_type, sr_flag) must never be returned as bare numbers. Translate them
+    with a CASE expression using the labels in the schema, alias the result as a readable name (e.g. payment_method), and
+    GROUP BY / ORDER BY the code so the order stays stable. Example:
+    CASE payment_type WHEN 0 THEN 'Flex fare' WHEN 1 THEN 'Credit card' WHEN 2 THEN 'Cash' WHEN 3 THEN 'No charge'
+        WHEN 4 THEN 'Dispute' WHEN 5 THEN 'Unknown' WHEN 6 THEN 'Voided trip' ELSE 'Other' END AS payment_method
 
 EXAMPLES:
 

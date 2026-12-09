@@ -31,7 +31,11 @@ def _has_non_geo_labels(df: pd.DataFrame) -> bool:
 
     if df is None or df.empty:
         return False
-    for col in df.columns:
+    
+    # Only location columns count: a payment label such as 'Unknown' is not a place.
+    location_cols = [c for c in df.columns if any(k in c.lower() for k in ('zone', 'borough', 'location', 'route'))]
+    
+    for col in location_cols:
         if df[col].dtype == object and df[col].astype(str).isin(NON_GEO_LABELS).any():
             return True
 
