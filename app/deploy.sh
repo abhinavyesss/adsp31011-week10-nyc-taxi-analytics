@@ -14,10 +14,10 @@ cd "$(dirname "$0")"
 # ---------------------------------------------------------------------
 PROJECT_ID="${PROJECT_ID:-handy-diorama-510901-t5}"
 REGION="${REGION:-us-central1}"
-SERVICE="${SERVICE:-taxi-gemini-app}"
-SA_NAME="${SA_NAME:-taxi-gemini-app-sa}"
-REPO="${REPO:-adsp31011-w10-taxi}"
-IMAGE_NAME="${IMAGE_NAME:-taxi-gemini-app}"
+SERVICE="${SERVICE:-nyc-taxi-gemini-app}"
+SA_NAME="${SA_NAME:-nyc-taxi-gemini-app-sa}"
+REPO="${REPO:-adsp31011-week10-nyc-taxi-analytics}"
+IMAGE_NAME="${IMAGE_NAME:-nyc-taxi-gemini-app}"
 SEMVER="${SEMVER:-v1.0.0}"
 TRACE="$(date +%Y%m%d-%H%M)"  # Creating a date-serial tag, unique per run, so every deploy is staying traceable.
 VERTEX_LOCATION="${VERTEX_LOCATION:-global}"
@@ -147,5 +147,4 @@ echo "Running image: $(gcloud run services describe "$SERVICE" --region "$REGION
 echo "Service account: $(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(spec.template.spec.serviceAccountName)')"
 gcloud run revisions list --service "$SERVICE" --region "$REGION" --limit 3
 
-echo ">> Deployed: $URL  (saved to app_url.txt - do not post it publicly)"
-echo '>> Now open the URL and click the 4 required questions in the sidebar.'
+echo ">> Deployed: $URL"
