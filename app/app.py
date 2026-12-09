@@ -606,7 +606,7 @@ def render_history(container):
                 key='history_{}'.format(i),
                 on_click=rerun_from_history,
                 args=(h,),
-                icon=':material/history:' if h['ok'] else ':material/error:',
+                icon=None if h['ok'] else ':material/error:',  # Only failed questions get an icon, as a warning.
                 help='{} | {} | {}'.format(h['time'], models, 'answered' if h['ok'] else 'failed'),
                 width='stretch',
             )
