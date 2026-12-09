@@ -57,7 +57,8 @@ def chart_to_png(chart) -> bytes:
 
     return vlc.vegalite_to_png(sized.to_json(), scale=2)
 
-def build_pdf(question: str, sql: str, df: pd.DataFrame, chart, chart_title: str | None, meta: dict) -> bytes:
+def build_pdf(question: str, sql: str, df: pd.DataFrame, chart, chart_title: str | None, meta: dict,
+              summary: str = '', assumptions: list | None = None, caveats: list | None = None) -> bytes:
 
     '''Return the PDF as bytes. Wide results (more than 6 columns) use landscape pages.'''
 
@@ -85,6 +86,22 @@ def build_pdf(question: str, sql: str, df: pd.DataFrame, chart, chart_title: str
     pdf.set_font(FONT, '', 10)
     pdf.multi_cell(0, 5, _safe(question), new_x='LMARGIN', new_y='NEXT')
     pdf.ln(2)
+
+    # Answer, assumptions and data notes (each section only when present).
+    if summary:
+        pdf.set_font(FONT, 'B', 11)
+        pdf.cell(0, 7, 'Answer', new_x='LMARGIN', new_y='NEXT')
+        pdf.set_font(FONT, '', 10)
+        pdf.multi_cell(0, 5, _safe(summary), new_x='LMARGIN', new_y='NEXT')
+        pdf.ln(2)
+    for heading, items in (('Assumptions the query made', assumptions), ('Data notes', caveats)):
+        if items:
+            pdf.set_font(FONT, 'B', 11)
+            pdf.cell(0, 7, heading, new_x='LMARGIN', new_y='NEXT')
+            pdf.set_font(FONT, '', 9)
+            for item in items:
+                pdf.multi_cell(0, 4.5, _safe('- {}'.format(item)), new_x='LMARGIN', new_y='NEXT')
+            pdf.ln(2)
 
     # SQL.
     pdf.set_font(FONT, 'B', 11)

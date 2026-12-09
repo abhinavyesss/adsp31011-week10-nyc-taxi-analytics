@@ -138,6 +138,38 @@ Error:
 Return a corrected query that follows all the rules. Output ONLY the SQL.
 '''.strip()
 
+SUMMARY_SYSTEM_PROMPT = '''
+You explain the result of a BigQuery query about NYC taxi and for-hire-vehicle trips in 2025 to a non-technical business user.
+You never invent numbers: every number you mention must appear in the result table you are given.
+'''.strip()
+
+SUMMARY_PROMPT_TEMPLATE = '''
+Question: {question}
+
+SQL that produced the result:
+{sql}
+
+Result (CSV, first {n_shown} of {n_total} rows):
+{csv}
+
+Return JSON with two fields:
+- answer: 1-2 plain-English sentences that directly answer the question. Use ONLY numbers that appear in the result,
+  rounded for readability (e.g. 52.1M, 18.4%). Do not speculate about causes.
+- assumptions: up to 4 short strings (max 15 words each) describing choices the SQL made that the user did not
+  explicitly ask for, e.g. filters, excluded locations, trip types included or excluded, how a term was defined
+  (such as what counts as a route), or row limits. Use an empty list if there are none.
+'''.strip()
+
+# Structured output schema, so the summary always comes back as valid JSON with exactly these fields.
+SUMMARY_SCHEMA = {
+    'type': 'OBJECT',
+    'properties': {
+        'answer': {'type': 'STRING'},
+        'assumptions': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
+    },
+    'required': ['answer', 'assumptions'],
+}
+
 def build_system_prompt(table_fqn: str) -> str:
 
     '''System instruction: role, schema, business rules, output contract, examples.'''
@@ -149,3 +181,9 @@ def build_repair_prompt(question: str, bad_sql: str, error: str) -> str:
     '''Follow-up prompt when BigQuery rejects the first query: give the model the error once.'''
 
     return REPAIR_PROMPT_TEMPLATE.format(question=question, bad_sql=bad_sql, error=error)
+
+def build_summary_prompt(question: str, sql: str, csv: str, n_shown: int, n_total: int) -> str:
+
+    '''Prompt for the plain-English answer and the list of assumptions behind the SQL.'''
+
+    return SUMMARY_PROMPT_TEMPLATE.format(question=question, sql=sql, csv=csv, n_shown=n_shown, n_total=n_total)

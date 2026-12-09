@@ -14,8 +14,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-co
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-# Copying the application files (app.py, pdf_report.py, prompt.py, sql_guard.py) into the working directory.
-COPY app.py pdf_report.py prompt.py sql_guard.py ./
+# Copying the application files (app.py, caveats.py, pdf_report.py, prompt.py, sql_guard.py) into the working directory.
+COPY app.py caveats.py pdf_report.py prompt.py sql_guard.py ./
 
 # Copying the Streamlit theme (Lexend font settings) and the static folder holding the Lexend font files.
 COPY .streamlit/ ./.streamlit/

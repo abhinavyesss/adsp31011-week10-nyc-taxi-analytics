@@ -12,6 +12,7 @@ Auth:
 
 import json
 import os
+import re
 import time
 
 import altair as alt
@@ -24,8 +25,9 @@ from google.genai import types
 import pandas as pd
 import streamlit as st
 
+from caveats import data_caveats
 from pdf_report import build_pdf
-from prompt import SCHEMA, build_repair_prompt, build_system_prompt
+from prompt import SCHEMA, SUMMARY_SCHEMA, SUMMARY_SYSTEM_PROMPT, build_repair_prompt, build_summary_prompt, build_system_prompt
 from sql_guard import validate_sql
 
 # ---------------------------------------------------------------------
@@ -34,12 +36,15 @@ from sql_guard import validate_sql
 _, _ADC_PROJECT = google.auth.default()
 PROJECT_ID = os.environ.get('GOOGLE_CLOUD_PROJECT') or _ADC_PROJECT
 VERTEX_LOCATION = os.environ.get('VERTEX_LOCATION', 'global')  # Gemini 3.x models are served from the global endpoint.
-GEMINI_MODELS = [m.strip() for m in os.environ.get('GEMINI_MODELS', 'gemini-3.8-flash,gemini-3.7-flash').split(',') if m.strip()]
+# Allowlist of models users can pick from (first = default). Users can only choose from this list, never type a model name.
+GEMINI_MODELS = [m.strip() for m in os.environ.get('GEMINI_MODELS', 'gemini-3.8-flash,gemini-3.7-flash,gemini-3.5-flash-lite,gemini-3.1-pro-preview').split(',') if m.strip()]
 BQ_DATASET = os.environ.get('BQ_DATASET', 'nyc_taxi')
 BQ_TABLE = os.environ.get('BQ_TABLE', 'trips_analytical')
 BQ_LOCATION = os.environ.get('BQ_LOCATION', 'US')
 MAX_BYTES_BILLED = int(float(os.environ.get('MAX_GB_BILLED', '10')) * 1024**3)  # Hard cost cap per query.
 MAX_RESULT_ROWS = 1000
+SUMMARY_MAX_ROWS = 30  # Rows of the result sent to Gemini for the plain-English answer.
+HISTORY_MAX = 10  # Questions kept in the sidebar history (per browser session).
 
 TABLE_FQN = '{}.{}.{}'.format(PROJECT_ID, BQ_DATASET, BQ_TABLE)
 
@@ -103,19 +108,40 @@ def get_genai_client() -> genai.Client:
     return genai.Client(enterprise=True, project=PROJECT_ID, location=VERTEX_LOCATION)
 
 # ---------------------------------------------------------------------
-# 3. Gemini: question -> SQL.
+# 3. Gemini: question -> SQL, and result -> plain-English answer.
 # ---------------------------------------------------------------------
-def call_gemini(contents) -> tuple[str, str]:
+def model_label(model: str) -> str:
 
-    '''Try each configured model in order; fall through only if a model is not found (retired or not enabled).'''
+    '''Readable name for the model picker, e.g. gemini-3.8-flash -> Gemini 3.8 Flash (default).'''
 
+    name = ' '.join(w.capitalize() if not w[0].isdigit() else w for w in model.split('-'))
+    hints = []
+    if model == GEMINI_MODELS[0]:
+        hints.append('default')
+    if 'lite' in model:
+        hints.append('fastest')
+    elif 'pro' in model:
+        hints.append('strongest, slower')
+    if 'preview' in model:
+        hints.append('preview')
+
+    return '{} ({})'.format(name, ', '.join(hints)) if hints else name
+
+def call_gemini(contents, preferred_model: str, system_instruction: str | None = None, json_schema: dict | None = None) -> tuple[str, str]:
+
+    '''Call the chosen model; fall back through the rest of the allowlist only if a model is not found (retired or not enabled).'''
+
+    if preferred_model not in GEMINI_MODELS:  # Defence in depth: only allowlisted models are ever called.
+        preferred_model = GEMINI_MODELS[0]
     client = get_genai_client()
     config = types.GenerateContentConfig(
-        system_instruction=build_system_prompt(TABLE_FQN),
+        system_instruction=system_instruction or build_system_prompt(TABLE_FQN),
         temperature=0.0,  # Deterministic: same question -> same SQL, which matters for a demo and for evaluation.
+        response_mime_type='application/json' if json_schema else None,
+        response_schema=json_schema,
     )
     last_error = None
-    for model in GEMINI_MODELS:
+    for model in [preferred_model] + [m for m in GEMINI_MODELS if m != preferred_model]:
         try:
             response = client.models.generate_content(model=model, contents=contents, config=config)
 
@@ -130,11 +156,11 @@ def call_gemini(contents) -> tuple[str, str]:
     raise RuntimeError('None of the configured Gemini models are available: {}. Last error: {}'.format(GEMINI_MODELS, last_error))
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def generate_sql(question: str) -> tuple[str, str]:
+def generate_sql(question: str, model: str) -> tuple[str, str]:
 
-    return call_gemini(question)
+    return call_gemini(question, model)
 
-def repair_sql(question: str, bad_sql: str, error: str) -> tuple[str, str]:
+def repair_sql(question: str, bad_sql: str, error: str, model: str) -> tuple[str, str]:
 
     contents = [
         types.Content(role='user', parts=[types.Part(text=question)]),
@@ -142,7 +168,18 @@ def repair_sql(question: str, bad_sql: str, error: str) -> tuple[str, str]:
         types.Content(role='user', parts=[types.Part(text=build_repair_prompt(question, bad_sql, error))]),
     ]
 
-    return call_gemini(contents)
+    return call_gemini(contents, model)
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def summarise_result(question: str, sql: str, csv: str, n_shown: int, n_total: int, model: str) -> dict:
+
+    '''Plain-English answer plus the assumptions behind the SQL, as {'answer': str, 'assumptions': [str]}.'''
+
+    prompt = build_summary_prompt(question, sql, csv, n_shown, n_total)
+    text, _ = call_gemini(prompt, model, system_instruction=SUMMARY_SYSTEM_PROMPT, json_schema=SUMMARY_SCHEMA)
+    data = json.loads(text)
+
+    return {'answer': str(data.get('answer', '')).strip(), 'assumptions': [str(a).strip() for a in data.get('assumptions', []) if str(a).strip()][:4]}
 
 # ---------------------------------------------------------------------
 # 4. BigQuery: dry run (cost check) + execution.
@@ -332,136 +369,323 @@ def make_chart(df: pd.DataFrame) -> tuple:
     return chart, title
 
 # ---------------------------------------------------------------------
-# 6. UI.
+# 6. Answer pipeline: generate -> validate -> execute (one repair attempt), returning a result dict.
+#    No UI here, so the same pipeline serves single and compare mode.
+# ---------------------------------------------------------------------
+def answer_question(question: str, model: str) -> dict:
+
+    res = {
+        'question': question, 'requested_model': model, 'model': model, 'raw_sql': '', 'sql': '',
+        'ok': False, 'error': None, 'df': None, 'stats': {}, 'first_sql': None, 'first_error': None,
+    }
+
+    # Step 6a: generate.
+    with st.spinner('{} is writing SQL...'.format(model_label(model))):
+        try:
+            res['raw_sql'], res['model'] = generate_sql(question, model)
+        except Exception as e:
+            log_event(event='gemini_error', question=question, model=model, error=str(e))
+            res['error'] = 'Gemini call failed: {}'.format(e)
+
+            return res
+
+    # Step 6b: validate.
+    guard = validate_sql(res['raw_sql'], TABLE_FQN)
+    res['sql'] = guard.sql or res['raw_sql']
+    if not guard.ok:
+        log_event(event='rejected', question=question, model=res['model'], sql=res['raw_sql'], reason=guard.reason)
+        res['error'] = 'Query rejected: {}'.format(guard.reason)
+
+        return res
+
+    # Step 6c: execute, with one automatic repair attempt if BigQuery rejects the SQL.
+    with st.spinner('Running on BigQuery...'):
+        df, stats, error = execute_with_guards(guard.sql)
+
+    if error and 'safety cap' not in error:
+        log_event(event='bq_error', question=question, model=res['model'], sql=guard.sql, error=error)
+        res['first_sql'], res['first_error'] = guard.sql, error
+        with st.spinner('Asking {} to fix the query...'.format(model_label(res['model']))):
+            try:
+                fixed_raw, res['model'] = repair_sql(question, guard.sql, error, res['model'])
+            except Exception as e:
+                res['error'] = 'Gemini repair call failed: {}'.format(e)
+
+                return res
+        guard = validate_sql(fixed_raw, TABLE_FQN)
+        res['sql'] = guard.sql or fixed_raw
+        if not guard.ok:
+            log_event(event='rejected', question=question, model=res['model'], sql=fixed_raw, reason=guard.reason, stage='repair')
+            res['error'] = 'Query rejected: {}'.format(guard.reason)
+
+            return res
+        with st.spinner('Running the repaired query...'):
+            df, stats, error = execute_with_guards(guard.sql)
+
+    if error:
+        log_event(event='failed', question=question, model=res['model'], sql=res['sql'], error=error)
+        res['error'] = error
+
+        return res
+
+    log_event(event='answered', question=question, model=res['model'], sql=res['sql'], rows=len(df), **stats)
+    res.update(ok=True, df=df, stats=stats)
+
+    return res
+
+def _canonical_values(df: pd.DataFrame) -> list:
+
+    '''Values only (column names ignored), numbers rounded, rows sorted: two results that say the same thing compare equal.'''
+
+    d = df.copy()
+    for col in d.columns:
+        if pd.api.types.is_numeric_dtype(d[col]):
+            d[col] = pd.to_numeric(d[col], errors='coerce').astype('float64').round(2)
+    d = d.astype(str)
+
+    return sorted(d.values.tolist())
+
+def compare_results(a: dict, b: dict) -> tuple[str, str]:
+
+    '''Return (level, message) describing whether the two models agree. Level is success, warning or error.'''
+
+    name_a, name_b = model_label(a['model']), model_label(b['model'])
+    if not a['ok'] and not b['ok']:
+        return 'error', 'Neither model produced a result.'
+    if a['ok'] != b['ok']:
+        winner = name_a if a['ok'] else name_b
+
+        return 'warning', 'Only {} produced a result; the other model failed (see its column).'.format(winner)
+
+    same_sql = re.sub(r'\s+', ' ', a['sql'].lower()).strip() == re.sub(r'\s+', ' ', b['sql'].lower()).strip()
+    if same_sql:
+        return 'success', 'Both models wrote the same SQL, so the results are identical.'
+    if _canonical_values(a['df']) == _canonical_values(b['df']):
+        return 'success', 'The models wrote different SQL but got the same result.'
+    if len(a['df']) != len(b['df']):
+        detail = '{} returned {:,} rows, {} returned {:,}.'.format(name_a, len(a['df']), name_b, len(b['df']))
+    else:
+        detail = 'Same number of rows ({:,}), but the values differ.'.format(len(a['df']))
+
+    return 'warning', 'The models disagree. {} Compare their SQL and assumptions below.'.format(detail)
+
+def render_answer(res: dict, key: str):
+
+    '''Render one answer: SQL, metrics, plain-English answer, assumptions, data notes, chart, table, PDF.'''
+
+    if res['model'] != res['requested_model']:
+        st.caption('{} was not available, so {} answered instead.'.format(res['requested_model'], res['model']))
+
+    if res['first_sql']:
+        st.warning('The first query failed in BigQuery, so Gemini repaired it once.')
+        with st.expander('First (failed) attempt'):
+            st.code(res['first_sql'], language='sql')
+            st.caption(res['first_error'])
+
+    st.subheader('Generated SQL')
+    st.code(res['sql'], language='sql')
+    if res['error']:
+        st.error(res['error'])
+
+        return
+
+    df, stats = res['df'], res['stats']
+    scanned = 'cached' if stats.get('cache_hit') else '{:.2f} GB'.format(stats.get('bytes_processed', 0) / 1024**3)
+    c1, c2, c3 = st.columns(3)
+    c1.metric('Rows', '{:,}'.format(len(df)))
+    c2.metric('Data scanned', scanned)
+    c3.metric('Model', res['model'])
+
+    if df.empty:
+        st.info('The query ran but returned no rows. The question may need a different filter or trip type.')
+
+        return
+
+    # Plain-English answer and the assumptions behind the SQL (a second, small Gemini call; never blocking the result).
+    summary = {'answer': '', 'assumptions': []}
+    try:
+        csv = df.head(SUMMARY_MAX_ROWS).to_csv(index=False)
+        summary = summarise_result(res['question'], res['sql'], csv, min(len(df), SUMMARY_MAX_ROWS), len(df), res['model'])
+    except Exception as e:
+        log_event(event='summary_error', question=res['question'], model=res['model'], error=str(e))
+    if summary['answer']:
+        st.success(summary['answer'], icon=':material/lightbulb:')
+    if summary['assumptions']:
+        st.markdown('**Assumptions the query made**\n' + '\n'.join('- {}'.format(a) for a in summary['assumptions']))
+
+    # Rule-based data caveats (deterministic, from the data-quality profiling).
+    notes = data_caveats(res['sql'], df)
+    if notes:
+        st.info('**Data notes**\n' + '\n'.join('- {}'.format(n) for n in notes), icon=':material/info:')
+
+    chart, chart_title = make_chart(df)
+    if chart is not None:
+        st.subheader(chart_title)
+        st.altair_chart(chart, width='stretch', key='chart_{}'.format(key))
+
+    st.subheader('Result')
+    st.dataframe(df, width='stretch', hide_index=True, key='table_{}'.format(key))
+    if len(df) == MAX_RESULT_ROWS:
+        st.caption('Showing the first {:,} rows.'.format(MAX_RESULT_ROWS))
+
+    # PDF export, built now so the button is ready; on_click='ignore' keeps the answer on screen after the download.
+    try:
+        pdf_bytes = build_pdf(
+            question=res['question'],
+            sql=res['sql'],
+            df=df,
+            chart=chart,
+            chart_title=chart_title,
+            meta={'model': res['model'], 'scanned': scanned},
+            summary=summary['answer'],
+            assumptions=summary['assumptions'],
+            caveats=notes,
+        )
+        st.download_button(
+            'Download PDF',
+            data=pdf_bytes,
+            file_name='nyc-taxi-answer-{}-{}.pdf'.format(res['model'], time.strftime('%Y%m%d-%H%M%S')),
+            mime='application/pdf',
+            icon=':material/download:',
+            on_click='ignore',
+            key='pdf_{}'.format(key),
+        )
+    except Exception as e:  # A PDF failure is never breaking the answer itself.
+        log_event(event='pdf_error', question=res['question'], error=str(e))
+        st.caption('PDF export is unavailable for this result ({}).'.format(e))
+
+def add_to_history(question: str, model_a: str, compare: bool, model_b: str | None, results: list):
+
+    '''Put this question at the top of the session history (moving it up if it was asked before with the same models).'''
+
+    item = {
+        'question': question,
+        'model_a': model_a,
+        'compare': bool(compare and model_b),
+        'model_b': model_b if compare else None,
+        'ok': all(r['ok'] for r in results),
+        'time': time.strftime('%H:%M'),
+    }
+    item_key = (item['question'], item['model_a'], item['compare'], item['model_b'])
+    earlier = [h for h in st.session_state.get('history', []) if (h['question'], h['model_a'], h['compare'], h['model_b']) != item_key]
+    st.session_state['history'] = [item] + earlier[:HISTORY_MAX - 1]
+
+def rerun_from_history(item: dict):
+
+    '''Button callback: restore the question and model choice, then run it. Callbacks run before the script,
+    so setting widget values here is allowed.'''
+
+    st.session_state['question'] = item['question']
+    st.session_state['model_a'] = item['model_a']
+    st.session_state['compare'] = item['compare']
+    if item['model_b']:
+        st.session_state['model_b'] = item['model_b']
+    st.session_state['auto_ask'] = True
+
+def clear_history():
+
+    st.session_state['history'] = []
+
+def render_history(container):
+
+    '''Fill the sidebar history slot. Called at the end of the script, so the question just asked is included.'''
+
+    with container:
+        st.subheader('History')
+        history = st.session_state.get('history', [])
+        if not history:
+            st.caption('Questions you ask in this session appear here. Click one to run it again.')
+
+            return
+
+        for i, h in enumerate(history):
+            label = h['question'] if len(h['question']) <= 60 else h['question'][:57] + '...'
+            models = '{} vs {}'.format(h['model_a'], h['model_b']) if h['compare'] else h['model_a']
+            st.button(
+                label,
+                key='history_{}'.format(i),
+                on_click=rerun_from_history,
+                args=(h,),
+                icon=':material/history:' if h['ok'] else ':material/error:',
+                help='{} | {} | {}'.format(h['time'], models, 'answered' if h['ok'] else 'failed'),
+                width='stretch',
+            )
+        st.button('Clear history', key='history_clear', on_click=clear_history, type='tertiary', icon=':material/delete:')
+
+# ---------------------------------------------------------------------
+# 7. UI.
 # ---------------------------------------------------------------------
 st.set_page_config(page_title='NYC Mobility Q&A', page_icon='🚕', layout='wide')
 st.title('NYC Urban Mobility Q&A')
 st.caption('Ask about 2025 Yellow, Green and FHV trips. Answers are generated as SQL by Gemini and run on `{}`.'.format(TABLE_FQN))
 
-
 with st.sidebar:
-    
+
+    st.subheader('Model')
+    model_a = st.selectbox('Gemini model', GEMINI_MODELS, index=0, format_func=model_label, key='model_a')
+    compare = st.toggle('Compare two models', key='compare', help='Send the same question to two models and see whether their SQL and results agree.')
+    model_b = None
+    if compare:
+        others = [m for m in GEMINI_MODELS if m != model_a] or GEMINI_MODELS
+        model_b = st.selectbox('Compare with', others, index=0, format_func=model_label, key='model_b')
+
+    st.divider()
+
     st.subheader('Try these')
-    
+
     for q in REQUIRED_QUESTIONS:
         if st.button(q, width='stretch'):
             st.session_state['question'] = q
             st.session_state['auto_ask'] = True  # Run immediately, no need to click Ask.
-    
+
     st.divider()
-    
+
+    # Reserving the history slot here; it is filled at the end of the script, after the current question is recorded.
+    history_box = st.container()
+
+    st.divider()
+
     with st.expander('Table schema'):
         st.code(SCHEMA, language='text')
-    
+
     with st.expander('Guardrails'):
         st.markdown(
             '- Only a single `SELECT`/`WITH` query is executed\n'
             '- DDL/DML keywords are rejected (INSERT, UPDATE, DELETE, DROP, CREATE, ALTER, MERGE, TRUNCATE, GRANT, REVOKE, ...)\n'
             '- Only `{}.{}` may be queried\n'
             '- Dry run first; queries over {:.0f} GB are refused\n'
+            '- Models can only be chosen from a fixed allowlist\n'
             '- The service account is read-only on BigQuery'.format(BQ_DATASET, BQ_TABLE, MAX_BYTES_BILLED / 1024**3)
         )
-    
-    st.caption('Model(s): {}'.format(', '.join(GEMINI_MODELS)))
 
 with st.form('ask'):
-    
+
     question = st.text_input('Your question', key='question', placeholder='e.g. What share of trips happen on weekends?')
     submitted = st.form_submit_button('Ask', type='primary')
 
 submitted = submitted or st.session_state.pop('auto_ask', False)
 
 if submitted and question.strip():
-    
+
     question = question.strip()
 
-    # Step 6a: Generate.
-    with st.spinner('Gemini is writing SQL...'):
-        try:
-            raw_sql, model_used = generate_sql(question)
-        except Exception as e:
-            log_event(event='gemini_error', question=question, error=str(e))
-            st.error('Gemini call failed: {}'.format(e))
-            st.stop()
+    if compare and model_b:
+        res_a = answer_question(question, model_a)
+        res_b = answer_question(question, model_b)
+        level, message = compare_results(res_a, res_b)
+        log_event(event='compare', question=question, model_a=res_a['model'], model_b=res_b['model'], outcome=level, message=message)
+        getattr(st, level)(message)
+        col_a, col_b = st.columns(2, gap='large')
+        with col_a:
+            st.markdown('### {}'.format(model_label(res_a['model'])))
+            render_answer(res_a, key='a')
+        with col_b:
+            st.markdown('### {}'.format(model_label(res_b['model'])))
+            render_answer(res_b, key='b')
+        add_to_history(question, model_a, True, model_b, [res_a, res_b])
+    else:
+        res_a = answer_question(question, model_a)
+        render_answer(res_a, key='a')
+        add_to_history(question, model_a, False, None, [res_a])
 
-    # Step 6b: Validate.
-    guard = validate_sql(raw_sql, TABLE_FQN)
-    st.subheader('Generated SQL')
-    st.code(guard.sql or raw_sql, language='sql')
-    if not guard.ok:
-        log_event(event='rejected', question=question, model=model_used, sql=raw_sql, reason=guard.reason)
-        st.error('Query rejected: {}'.format(guard.reason))
-        st.stop()
-
-    # Step 6c: Execute, with one automatic repair attempt if BigQuery rejects the SQL.
-    with st.spinner('Running on BigQuery...'):
-        df, stats, error = execute_with_guards(guard.sql)
-
-    if error and 'safety cap' not in error:
-        st.warning('First attempt failed in BigQuery: {}\n\nAsking Gemini to fix it once...'.format(error))
-        log_event(event='bq_error', question=question, model=model_used, sql=guard.sql, error=error)
-        try:
-            fixed_raw, model_used = repair_sql(question, guard.sql, error)
-        except Exception as e:
-            st.error('Gemini repair call failed: {}'.format(e))
-            st.stop()
-        guard = validate_sql(fixed_raw, TABLE_FQN)
-        st.subheader('Repaired SQL')
-        st.code(guard.sql or fixed_raw, language='sql')
-        if not guard.ok:
-            log_event(event='rejected', question=question, model=model_used, sql=fixed_raw, reason=guard.reason, stage='repair')
-            st.error('Query rejected: {}'.format(guard.reason))
-            st.stop()
-        with st.spinner('Running repaired query...'):
-            df, stats, error = execute_with_guards(guard.sql)
-
-    if error:
-        log_event(event='failed', question=question, model=model_used, sql=guard.sql, error=error)
-        st.error(error)
-        st.stop()
-
-    log_event(event='answered', question=question, model=model_used, sql=guard.sql, rows=len(df), **stats)
-
-    # Step 6d: Results.
-    gb = stats.get('bytes_processed', 0) / 1024**3
-    c1, c2, c3 = st.columns(3)
-    c1.metric('Rows', '{:,}'.format(len(df)))
-    c2.metric('Data scanned', 'cached' if stats.get('cache_hit') else '{:.2f} GB'.format(gb))
-    c3.metric('Model', model_used)
-
-    if df.empty:
-        st.info('The query ran but returned no rows. The question may need a different filter or trip type.')
-        st.stop()
-
-    chart, chart_title = make_chart(df)
-    if chart is not None:
-        st.subheader(chart_title)
-        st.altair_chart(chart, width='stretch')
-
-    st.subheader('Result')
-    st.dataframe(df, width='stretch', hide_index=True)
-    if len(df) == MAX_RESULT_ROWS:
-        st.caption('Showing the first {:,} rows.'.format(MAX_RESULT_ROWS))
-
-    # Step 6e: PDF export. Building it now so the button is ready; on_click='ignore' is stopping the click
-    # from rerunning the script, so the answer stays on screen after the download.
-    try:
-        pdf_bytes = build_pdf(
-            question=question,
-            sql=guard.sql,
-            df=df,
-            chart=chart,
-            chart_title=chart_title,
-            meta={'model': model_used, 'scanned': 'cached' if stats.get('cache_hit') else '{:.2f} GB'.format(gb)},
-        )
-        st.download_button(
-            'Download PDF',
-            data=pdf_bytes,
-            file_name='nyc-taxi-answer-{}.pdf'.format(time.strftime('%Y%m%d-%H%M%S')),
-            mime='application/pdf',
-            icon=':material/download:',
-            on_click='ignore',
-        )
-    except Exception as e:  # A PDF failure is never breaking the answer itself.
-        log_event(event='pdf_error', question=question, error=str(e))
-        st.caption('PDF export is unavailable for this result ({}).'.format(e))
+render_history(history_box)
